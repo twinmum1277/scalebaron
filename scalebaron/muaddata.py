@@ -383,6 +383,8 @@ class MuadDataViewer:
         self.rgb_rectangle_selector = None
         self.rgb_crop_bounds = None  # (x1, x2, y1, y2) in pixel indices
         self.rgb_is_zoomed = False
+        # Set while Clear data resets sliders so those callbacks cannot redraw or open dialogs.
+        self._rgb_suppress_overlay = False
         self.rgb_sliders = {}
         self.rgb_slider_max_var = {'R': tk.DoubleVar(value=1.0), 'G': tk.DoubleVar(value=1.0), 'B': tk.DoubleVar(value=1.0)}
         self.rgb_max_limits = {}
@@ -4120,6 +4122,13 @@ class MuadDataViewer:
                 v = float(val)
                 val_label.config(text=str(int(round(v))))
                 self.update_rgb_max_value_display(c)
+                # Clear data resets every slider after the matrices are gone. Those
+                # callbacks are often delivered on the next Tk turn (inside the
+                # "Cleared" dialog) and used to open a stack of "No Data" warnings.
+                if self._rgb_suppress_overlay:
+                    return
+                if all(self.rgb_data[name] is None for name in "RGB"):
+                    return
                 self.view_rgb_overlay()
 
             # Use classic tk.Scale for reliable thumb tracking (ttk.Scale can fail on Windows)
@@ -4331,28 +4340,66 @@ class MuadDataViewer:
         """Update the slider value display for the specified RGB channel (no-op; value shown by slider callback)."""
         pass
 
+    def _release_rgb_zoom_selector(self):
+        """Drop the RGB rectangle selector without redrawing the overlay."""
+        self.rgb_zoom_active = False
+        selector = self.rgb_rectangle_selector
+        self.rgb_rectangle_selector = None
+        if selector is not None:
+            try:
+                selector.set_active(False)
+            except Exception:
+                pass
+        if hasattr(self, "rgb_zoom_button"):
+            self.rgb_zoom_button.config(text="Select region (RGB)", style="TButton")
+
+    def _reset_rgb_crop_state(self):
+        """Forget an RGB crop without redrawing."""
+        self.rgb_is_zoomed = False
+        self.rgb_crop_bounds = None
+        if hasattr(self, "rgb_save_crop_button"):
+            self.rgb_save_crop_button.config(state=tk.DISABLED)
+        if hasattr(self, "rgb_reset_zoom_button"):
+            self.rgb_reset_zoom_button.config(state=tk.DISABLED)
+
     def clear_rgb_data(self):
         """Clear all RGB data and reset the interface."""
-        self._clear_rgb_channels_only()
-        self._clear_rgb_hdf5_session()
-        if self.file_root_label is not None:
-            self.file_root_label.config(text="Nothing loaded yet")
-        # Clear the overlay displays
-        if hasattr(self, 'rgb_ax') and self.rgb_ax is not None:
-            self.rgb_ax.clear()
-            self.rgb_ax.axis('off')
-            self.rgb_ax.set_facecolor('black')
-        if hasattr(self, 'rgb_scale_bar_ax') and self.rgb_scale_bar_ax is not None:
-            self.rgb_scale_bar_ax.clear()
-            self.rgb_scale_bar_ax.axis('off')
-            self.rgb_scale_bar_ax.set_facecolor('black')
-        if hasattr(self, 'rgb_canvas'):
-            self.rgb_canvas.draw()
-        if hasattr(self, 'rgb_colorbar_ax') and self.rgb_colorbar_ax is not None:
-            self.rgb_colorbar_ax.clear()
-            self.rgb_colorbar_ax.axis('off')
-            if hasattr(self, 'rgb_colorbar_canvas'):
-                self.rgb_colorbar_canvas.draw()
+        # Slider command callbacks (and a live RectangleSelector) must not run
+        # view_rgb_overlay or blit against axes we are about to wipe.
+        self._rgb_suppress_overlay = True
+        try:
+            self._release_rgb_zoom_selector()
+            self._reset_rgb_crop_state()
+            self._clear_rgb_channels_only()
+            self._clear_rgb_hdf5_session()
+            if self.file_root_label is not None:
+                self.file_root_label.config(text="Nothing loaded yet")
+            if hasattr(self, "correlation_label"):
+                self.correlation_label.config(text="Pearson r: --")
+            # Clear the overlay displays
+            if hasattr(self, 'rgb_ax') and self.rgb_ax is not None:
+                self.rgb_ax.clear()
+                self.rgb_ax.axis('off')
+                self.rgb_ax.set_facecolor('black')
+            if hasattr(self, 'rgb_scale_bar_ax') and self.rgb_scale_bar_ax is not None:
+                self.rgb_scale_bar_ax.clear()
+                self.rgb_scale_bar_ax.axis('off')
+                self.rgb_scale_bar_ax.set_facecolor('black')
+            if hasattr(self, 'rgb_canvas'):
+                self.rgb_canvas.draw()
+            if hasattr(self, 'rgb_colorbar_ax') and self.rgb_colorbar_ax is not None:
+                self.rgb_colorbar_ax.clear()
+                self.rgb_colorbar_ax.axis('off')
+                if hasattr(self, 'rgb_colorbar_canvas'):
+                    self.rgb_colorbar_canvas.draw()
+            # Deliver any slider commands queued for the next idle turn
+            # before the confirmation dialog starts its own event loop.
+            try:
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+        finally:
+            self._rgb_suppress_overlay = False
         custom_dialogs.showinfo(self.root, "Cleared", "All RGB data has been cleared.")
 
     def _clear_rgb_channels_only(self):
@@ -5277,6 +5324,8 @@ class MuadDataViewer:
             custom_dialogs.showerror(self.root, "Error", f"Failed to load {channel} channel:\n{e}")
 
     def view_rgb_overlay(self, event=None):
+        if self._rgb_suppress_overlay:
+            return
         def rescale(mat, vmax):
             return np.clip(mat / (vmax + 1e-6), 0, 1)
         def get_scaled_matrix(channel):
