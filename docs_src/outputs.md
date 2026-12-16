@@ -53,8 +53,9 @@ Muad'Data asks for a path when you save. Common export types include:
 | Viewed map / figure               | PNG or TIFF                                              |
 | Cropped or math-result matrix     | `.xlsx` or `.csv`                                        |
 | LOD-filtered matrix               | `.xlsx` or `.csv` (plus a metadata sidecar when written) |
+| Specimen-masked matrix            | `.xlsx` or `.csv` (`*_masked`); parent values inside the specimen mask, blank outside |
 | Background ROI                    | `.json`                                                  |
-| Polygon / region statistics table | `.csv`                                                   |
+| Polygon / region statistics table | `.csv` (Tabulate → Export to CSV)                        |
 | Z-stack summed matrix             | `.xlsx` or `.csv`                                        |
 | RGB-related matrices / images     | `.xlsx` / `.csv` / PNG or TIFF depending on the action   |
 

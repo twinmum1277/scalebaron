@@ -1426,6 +1426,18 @@ class MuadDataViewer:
             width=10,
         )
         self.magic_wand_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.save_masked_matrix_button = ttk.Button(
+            wand_group,
+            text="Save masked matrix",
+            command=self.save_masked_matrix,
+            width=16,
+        )
+        self.save_masked_matrix_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self._create_tooltip(
+            self.save_masked_matrix_button,
+            "Write a new matrix the same shape as the parent: values inside "
+            "the specimen mask are copied; outside pixels are blank (NaN).",
+        )
         ttk.Label(wand_group, text="Threshold × noise:", style="Hint.TLabel").pack(anchor='w', pady=(2, 0))
         wand_scale = ttk.Scale(
             wand_group,
@@ -2044,6 +2056,129 @@ class MuadDataViewer:
             custom_dialogs.showinfo(self.root, "Saved", f"Saved LOD-filtered matrix:\n{save_path}")
         except Exception as e:
             custom_dialogs.showerror(self.root, "Error", f"Failed to save LOD-filtered matrix:\n{e}")
+
+    def _combined_specimen_mask(self):
+        """OR together all stored specimen masks for the current map shape.
+
+        Returns
+        -------
+        (mask, n_rois) :
+            ``mask`` is a bool H×W array, or ``None`` if no usable specimen
+            masks are present. ``n_rois`` is how many ROI masks were combined.
+        """
+        if self.single_matrix is None:
+            return None, 0
+        h, w = self.single_matrix.shape
+        combined = None
+        n_rois = 0
+        for poly in self.polygon_data or []:
+            sm = poly.get("specimen_mask")
+            if sm is None:
+                continue
+            m = np.asarray(sm, dtype=bool)
+            if m.shape != (h, w):
+                continue
+            combined = m.copy() if combined is None else (combined | m)
+            n_rois += 1
+        return combined, n_rois
+
+    def _build_masked_matrix(self, inclusion_mask):
+        """Copy parent values inside ``inclusion_mask``; elsewhere NaN.
+
+        Preserves parent NaNs that fall inside the mask. Shape matches parent.
+        """
+        parent = np.asarray(self.single_matrix, dtype=float)
+        mask = np.asarray(inclusion_mask, dtype=bool)
+        if mask.shape != parent.shape:
+            raise ValueError(
+                f"Mask shape {mask.shape} does not match matrix shape {parent.shape}"
+            )
+        out = np.full(parent.shape, np.nan, dtype=float)
+        out[mask] = parent[mask]
+        return out
+
+    def save_masked_matrix(self):
+        """Save a new matrix with only specimen-mask pixels from the parent file.
+
+        Outside the mask, cells are blank (NaN). Same H×W as the loaded matrix
+        so the result stays spatially aligned for ScaleBarOn / further Muad'Data work.
+        """
+        if self.single_matrix is None:
+            custom_dialogs.showwarning(
+                self.root, "No Data", "Please load a matrix file first."
+            )
+            return
+
+        mask, n_rois = self._combined_specimen_mask()
+        if mask is None or n_rois == 0:
+            custom_dialogs.showwarning(
+                self.root,
+                "No Specimen Mask",
+                "Create a specimen mask first (Specimen Mask → ROI → Select),\n"
+                "then try Save masked matrix again.\n\n"
+                "Tabulate only writes a statistics table; this export writes a "
+                "full matrix with parent values kept inside the mask.",
+            )
+            return
+
+        pixel_count = int(np.count_nonzero(mask))
+        if pixel_count == 0:
+            custom_dialogs.showwarning(
+                self.root,
+                "Empty Mask",
+                "The specimen mask contains no pixels.",
+            )
+            return
+
+        src = self.single_file_path or ""
+        base_src, ext_src = os.path.splitext(src) if src else ("", ".xlsx")
+        ext = ext_src.lower() if ext_src.lower() in (".xlsx", ".csv") else ".xlsx"
+        default_name = (
+            (os.path.basename(base_src) + "_masked" + ext)
+            if base_src
+            else ("specimen_masked" + ext)
+        )
+        save_path = filedialog.asksaveasfilename(
+            defaultextension=ext,
+            initialfile=default_name,
+            filetypes=[("Excel files", "*.xlsx"), ("CSV files", "*.csv")],
+        )
+        if not save_path:
+            return
+
+        try:
+            masked = self._build_masked_matrix(mask)
+            df = pd.DataFrame(masked)
+            if save_path.lower().endswith(".csv"):
+                df.to_csv(save_path, header=False, index=False)
+            else:
+                if not save_path.lower().endswith(".xlsx"):
+                    save_path += ".xlsx"
+                df.to_excel(save_path, header=False, index=False)
+
+            roi_note = (
+                f"{n_rois} specimen ROI"
+                if n_rois == 1
+                else f"{n_rois} specimen ROIs (OR-combined)"
+            )
+            custom_dialogs.showinfo(
+                self.root,
+                "Saved",
+                f"Masked matrix saved successfully!\n\n"
+                f"File: {os.path.basename(save_path)}\n"
+                f"Source: {roi_note}\n"
+                f"Pixels kept: {pixel_count:,} of "
+                f"{self.single_matrix.size:,}\n"
+                f"Shape: {masked.shape} (same as parent)\n"
+                f"Outside mask: blank (NaN)\n\n"
+                f"You can import this into ScaleBarOn or reload it in Muad'Data.",
+            )
+        except Exception as e:
+            custom_dialogs.showerror(
+                self.root,
+                "Save Error",
+                f"Failed to save masked matrix:\n{e}",
+            )
 
     def _write_lod_metadata_file(self, filtered_path):
         """Write sidecar metadata text file describing LOD calculation."""
