@@ -73,6 +73,31 @@ def test_mixed_pixel_sizes_share_one_physical_frame():
     assert frame_h == pytest.approx(1000)
 
 
+def test_cells_per_pixel_puts_mixed_maps_on_one_spot_scale():
+    app = _app(pixel_size=35)
+    app.cells_per_pixel_by_sample = {"copied": 3}
+    panels, frame_w, frame_h = app._prepare_shared_scale_panels(
+        [np.ones((10, 10)), np.ones((30, 30))],
+        ["plain", "copied"],
+        False,
+    )
+    assert panels[0]["dx"] == pytest.approx(35)
+    assert panels[1]["dx"] == pytest.approx(35 / 3)
+    assert panels[0]["width_um"] == pytest.approx(350)
+    assert panels[1]["width_um"] == pytest.approx(350)
+    assert frame_w == pytest.approx(350)
+    assert frame_h == pytest.approx(350)
+
+
+def test_hdf5_cell_size_is_not_divided_again():
+    app = _app()
+    app.hdf5_pixel_sizes_xy = {"scan": (11.67, 11.67)}
+    app.cells_per_pixel_by_sample = {"scan": 3}
+    panels, _, _ = app._prepare_shared_scale_panels([np.ones((6, 6))], ["scan"], False)
+    assert panels[0]["dx"] == pytest.approx(11.67)
+    assert panels[0]["width_um"] == pytest.approx(70.02)
+
+
 def test_anisotropic_pixels_use_both_axes():
     app = _app()
     app.hdf5_pixel_sizes_xy = {"scan": (5.0, 10.0)}

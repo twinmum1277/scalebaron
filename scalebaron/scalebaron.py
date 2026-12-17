@@ -26,6 +26,7 @@ import shutil
 import pandas as pd
 from .matrix_filename import parse_matrix_filename as _parse_matrix_filename
 from .csv_matrix import load_csv_matrix_or_raise
+from .pixel_repeat import repeated_square_factor
 from . import hdf5_session
 import base64
 import io
@@ -652,6 +653,7 @@ class CompositeApp:
         self.progress_data = {}  # {(sample, element, unit_type): status} where status is 'complete', 'partial', 'missing_file', or None
         self.sample_include = {}  # sample name -> bool; which samples to include in scaling/preview (default True)
         self.sample_aliases = {}  # sample name -> alias used for labels/overlays (optional)
+        self.cells_per_pixel_by_sample = {}  # sample name -> repeated-square size, when above 1
         
         # Status tracking for simplified log
         self.status = "Idle"  # Idle, Busy, Finishing
@@ -870,8 +872,8 @@ class CompositeApp:
         progress_frame.pack(fill=tk.BOTH, expand=True, pady=5, padx=5)
 
         # Progress table: frozen top two rows (units + elements) and frozen left columns
-        # (Include, Sample, Alias); main area scrolls both ways. Mirrors Excel freeze panes.
-        self._progress_frozen_cols = 3  # Include, Sample ID, Alias
+        # (Include, Sample, Cells/Pixel, Alias); main area scrolls both ways.
+        self._progress_frozen_cols = 4  # Include, Sample ID, Cells/Pixel, Alias
         self._progress_header_rows = 2
 
         self._progress_scroll_grid = tk.Frame(progress_frame, bg=self._gui_bg)
@@ -2053,6 +2055,7 @@ class CompositeApp:
         col_widths = [
             4,  # Include checkbox
             max(8, min(max_sample_len + 1, 24)),   # Sample ID
+            11,  # Cells/Pixel
             max(8, min(max_alias_len + 1, 24)),    # Alias
         ] + [5] * len(progress_cols)
 
@@ -2064,14 +2067,15 @@ class CompositeApp:
         frozen_col_px = [
             max(28, font_body.measure("☑") + 12),
             max(90, font_header.measure("Sample"), font_body.measure("0" * col_widths[1]) + 12),
-            max(80, font_header.measure("Alias"), font_body.measure("0" * col_widths[2]) + 12),
+            max(font_header.measure("Cells/Pixel") + 16, 72),
+            max(80, font_header.measure("Alias"), font_body.measure("0" * col_widths[3]) + 12),
         ]
         elem_col_px = []
         for c, (element, unit_type) in enumerate(progress_cols):
             w_px = max(
                 50,
                 font_header.measure(str(element)) + 14,
-                font_body.measure("0" * col_widths[3 + c]) + 10,
+                font_body.measure("0" * col_widths[4 + c]) + 10,
             )
             elem_col_px.append(w_px)
 
@@ -2082,13 +2086,13 @@ class CompositeApp:
             top.grid_columnconfigure(i, minsize=w_px)
             main.grid_columnconfigure(i, minsize=w_px)
 
-        # --- Frozen corner: header rows 0–1 for Include, Sample, Alias ---
-        tk.Label(corner, text="", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="center").grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
-        tk.Label(corner, text="", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=0, column=1, sticky="nsew", padx=1, pady=1)
-        tk.Label(corner, text="", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=0, column=2, sticky="nsew", padx=1, pady=1)
+        # --- Frozen corner: header rows 0–1 for Include, Sample, Cells/Pixel, Alias ---
+        for col in range(4):
+            tk.Label(corner, text="", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=0, column=col, sticky="nsew", padx=1, pady=1)
         tk.Label(corner, text="✓", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="center").grid(row=1, column=0, sticky="nsew", padx=1, pady=1)
         tk.Label(corner, text="Sample", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=1, column=1, sticky="nsew", padx=1, pady=1)
-        tk.Label(corner, text="Alias", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=1, column=2, sticky="nsew", padx=1, pady=1)
+        tk.Label(corner, text="Cells/Pixel", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="center").grid(row=1, column=2, sticky="nsew", padx=1, pady=1)
+        tk.Label(corner, text="Alias", bg=_bg_header, font=("TkDefaultFont", 11, "bold"), anchor="w").grid(row=1, column=3, sticky="nsew", padx=1, pady=1)
 
         # --- Frozen top strip: units (row 0) + element names (row 1), scrolls horizontally only ---
         idx = 0
@@ -2107,7 +2111,7 @@ class CompositeApp:
             tk.Label(top, text=element, bg=_bg_header, font=("TkDefaultFont", 11, "bold"),
                      anchor="center").grid(row=1, column=c, sticky="nsew", padx=1, pady=1)
 
-        # --- Frozen left strip: per-sample Include, Sample ID, Alias (scrolls vertically with main) ---
+        # --- Frozen left strip: Include, Sample, Cells/Pixel, Alias (scrolls vertically with main) ---
         # --- Main body: status cells only ---
         for r, sample in enumerate(self.progress_samples):
             incl = self.sample_include.get(sample, True)
@@ -2117,6 +2121,10 @@ class CompositeApp:
             incl_lbl.bind("<ButtonRelease-1>", lambda e, s=sample: self._toggle_sample_include(s))
             tk.Label(left, text=sample, bg=_bg_include_sample, font=("TkDefaultFont", 11),
                      anchor="w").grid(row=r, column=1, sticky="nsew", padx=1, pady=1)
+            cells_per_pixel = self._cells_per_pixel_display(sample)
+            cells_bg = "#F6C98A" if cells_per_pixel else _bg_include_sample
+            tk.Label(left, text=cells_per_pixel, bg=cells_bg, font=("TkDefaultFont", 11),
+                     anchor="center").grid(row=r, column=2, sticky="nsew", padx=1, pady=1)
             alias_text = self.sample_aliases.get(sample, "")
             alias_lbl = tk.Label(
                 left,
@@ -2126,7 +2134,7 @@ class CompositeApp:
                 anchor="w",
                 cursor="xterm",
             )
-            alias_lbl.grid(row=r, column=2, sticky="nsew", padx=1, pady=1)
+            alias_lbl.grid(row=r, column=3, sticky="nsew", padx=1, pady=1)
             alias_lbl.bind("<ButtonRelease-1>", lambda e, s=sample: self._edit_sample_alias(s))
 
             for c, (element, unit_type) in enumerate(progress_cols):
@@ -2545,8 +2553,22 @@ class CompositeApp:
             # Re-raise with more context
             raise Exception(f"Error loading file {os.path.basename(path)}: {str(e)}")
 
+    def _cells_per_pixel_factor(self, label):
+        """Spreadsheet cells along one side of a single measurement. Blank means 1."""
+        factor = getattr(self, "cells_per_pixel_by_sample", {}).get(label)
+        try:
+            factor = int(factor)
+        except (TypeError, ValueError):
+            return 1
+        return factor if factor >= 1 else 1
+
     def _pixel_size_xy_um(self, label):
-        """Return (dx, dy) in µm for one sample. Both must be positive."""
+        """Return (dx, dy) in µm per spreadsheet cell. Both must be positive.
+
+        The pixel size the user enters is the spot, one measurement. A map
+        whose readings were copied into N by N cells is drawn at spot / N.
+        An HDF5 session already stores µm per cell, so that size is used as given.
+        """
         xy = getattr(self, "hdf5_pixel_sizes_xy", None) or {}
         pair = xy.get(label) if isinstance(xy, dict) else None
         if pair and len(pair) >= 2 and pair[0] and pair[1]:
@@ -2567,7 +2589,8 @@ class CompositeApp:
             raise ValueError(
                 f"{label} has no positive pixel size, so it cannot be drawn on the shared spatial scale."
             )
-        return dx, dx
+        cells = self._cells_per_pixel_factor(label)
+        return dx / cells, dx / cells
 
     def downsample_matrix(self, matrix, target_max=512):
         """Block-average a matrix for faster rendering.
@@ -2723,6 +2746,28 @@ class CompositeApp:
 
         self.import_custom_pixel_sizes()
 
+    def _cells_per_pixel_display(self, sample):
+        """Integer for the Cells/Pixel column, or blank when each reading is one cell."""
+        factor = getattr(self, "cells_per_pixel_by_sample", {}).get(sample)
+        if not factor:
+            return ""
+        return str(int(factor))
+
+    def _report_repeated_pixels(self, loaded_samples, findings):
+        """Record a cells-per-pixel finding beside the sample and in the status log."""
+        if not hasattr(self, "cells_per_pixel_by_sample"):
+            self.cells_per_pixel_by_sample = {}
+        found = dict(findings)
+        for sample in loaded_samples:
+            factor = found.get(sample)
+            if factor:
+                self.cells_per_pixel_by_sample[sample] = factor
+                self.log_print(f"{sample}: {factor} cells per pixel detected")
+            else:
+                self.cells_per_pixel_by_sample.pop(sample, None)
+        if hasattr(self, "progress_table") and self.progress_table is not None:
+            self.update_progress_table()
+
     def load_data(self):
         if not self._has_data_source():
             custom_dialogs.showerror(
@@ -2855,6 +2900,8 @@ class CompositeApp:
             iqrs = []
             means = []
             new_samples = []  # Track which samples are new
+            repeated_pixels = []
+            loaded_samples = []
 
             # If using custom pixel sizes, only load data for samples present in the custom file
             samples_to_load = set(self.custom_pixel_sizes.keys()) if self.use_custom_pixel_sizes.get() else None
@@ -2882,6 +2929,10 @@ class CompositeApp:
                             matrix = self.load_matrix_2d(f)
                         self.labels.append(sample)
                         self.matrices.append(matrix)
+                        loaded_samples.append(sample)
+                        factor = repeated_square_factor(matrix)
+                        if factor:
+                            repeated_pixels.append((sample, factor))
                     except NotImplementedError as e:
                         custom_dialogs.showerror(self.master, "Not supported yet", str(e))
                         self.set_status("Idle")
@@ -2929,6 +2980,8 @@ class CompositeApp:
                 if hasattr(self, 'batch_progress_label'):
                     self.batch_progress_label.config(text=f"Sample {idx} of {num_files}: {display_name}")
                 self.master.update()
+
+            self._report_repeated_pixels(loaded_samples, repeated_pixels)
 
             # Merge new statistics with existing ones (folder workflow only)
             if self.hdf5_session_path:
@@ -3016,7 +3069,11 @@ class CompositeApp:
             if hasattr(self, 'batch_progress_bar'):
                 self.batch_progress_bar['value'] = 100
             if hasattr(self, 'batch_progress_label'):
-                self.batch_progress_label.config(text="Complete")
+                notices = [
+                    f"{sample}: {factor} cells per pixel detected"
+                    for sample, factor in getattr(self, "cells_per_pixel_by_sample", {}).items()
+                ]
+                self.batch_progress_label.config(text="; ".join(notices) if notices else "Complete")
 
     def _sample_aliases_path(self):
         """Return path to the CSV that stores global sample aliases for this output directory."""
@@ -3586,6 +3643,13 @@ class CompositeApp:
         panels, frame_w, frame_h = self._prepare_shared_scale_panels(
             self.matrices, self.labels, use_downsampling
         )
+        for panel in panels:
+            cells = self._cells_per_pixel_factor(panel["label"])
+            if cells > 1:
+                spot = panel["pixel_dx"] * cells
+                self.log_print(
+                    f"{panel['label']}: drawn at {panel['pixel_dx']:.2f} µm per cell ({spot:.2f} / {cells})"
+                )
         if use_downsampling and any(panel["factor"] > 1 for panel in panels):
             self.log_print(
                 "Large matrices were downsampled for display. Each specimen stays on the shared micron scale."
