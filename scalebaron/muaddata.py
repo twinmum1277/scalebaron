@@ -5,6 +5,7 @@ from tkinter import filedialog, ttk, colorchooser, simpledialog
 from . import custom_dialogs
 from .matrix_filename import parse_matrix_filename as _parse_matrix_filename
 from .csv_matrix import is_csv_path, load_csv_matrix
+from .pixel_repeat import repeated_square_factor
 from . import hdf5_session
 import numpy as np
 import pandas as pd
@@ -268,6 +269,87 @@ class MuadDataViewer:
         df = pd.read_excel(path, header=None)
         df = df.apply(pd.to_numeric, errors="coerce").dropna(how="all").dropna(axis=1, how="all")
         return df.to_numpy()
+
+    def _effective_pixel_size_um(self, spot=None, cells_per_pixel=None, from_hdf5=None):
+        """µm per spreadsheet cell. The typed size is one measurement, divided by cells/pixel.
+
+        An HDF5 session already supplies µm per cell, so that value is not divided.
+        """
+        if spot is None:
+            spot = self.pixel_size.get()
+        if cells_per_pixel is None:
+            cells_per_pixel = getattr(self, "cells_per_pixel", None)
+        if from_hdf5 is None:
+            from_hdf5 = getattr(self, "_pixel_size_from_hdf5", False)
+        try:
+            spot = float(spot)
+        except (TypeError, ValueError):
+            return 0.0
+        if not spot > 0:
+            return 0.0
+        if from_hdf5:
+            return spot
+        try:
+            factor = int(cells_per_pixel)
+        except (TypeError, ValueError):
+            factor = 1
+        if factor < 1:
+            factor = 1
+        return spot / factor
+
+    def _rgb_cell_size_um(self):
+        return self._effective_pixel_size_um(
+            self.rgb_pixel_size.get(),
+            getattr(self, "rgb_cells_per_pixel", None),
+            getattr(self, "_rgb_pixel_size_from_hdf5", False),
+        )
+
+    def _cells_per_pixel_note(self, factor, from_hdf5=False):
+        if from_hdf5:
+            return ""
+        try:
+            factor = int(factor)
+        except (TypeError, ValueError):
+            return ""
+        if factor <= 1:
+            return ""
+        return str(factor)
+
+    def _remember_cells_per_pixel(self, matrix, rgb=False):
+        factor = repeated_square_factor(matrix)
+        if rgb:
+            self._rgb_pixel_size_from_hdf5 = False
+            self.rgb_cells_per_pixel = factor
+        else:
+            self._pixel_size_from_hdf5 = False
+            self.cells_per_pixel = factor
+        self._refresh_cells_per_pixel_label(rgb=rgb)
+        return factor
+
+    def _clear_cells_per_pixel(self, rgb=False, from_hdf5=False):
+        if rgb:
+            self._rgb_pixel_size_from_hdf5 = from_hdf5
+            self.rgb_cells_per_pixel = None
+        else:
+            self._pixel_size_from_hdf5 = from_hdf5
+            self.cells_per_pixel = None
+        self._refresh_cells_per_pixel_label(rgb=rgb)
+
+    def _refresh_cells_per_pixel_label(self, rgb=False):
+        if rgb:
+            label = getattr(self, "rgb_cells_per_pixel_label", None)
+            note = self._cells_per_pixel_note(
+                getattr(self, "rgb_cells_per_pixel", None),
+                getattr(self, "_rgb_pixel_size_from_hdf5", False),
+            )
+        else:
+            label = getattr(self, "cells_per_pixel_label", None)
+            note = self._cells_per_pixel_note(
+                getattr(self, "cells_per_pixel", None),
+                getattr(self, "_pixel_size_from_hdf5", False),
+            )
+        if label is not None:
+            label.config(text=note)
     
     def __init__(self, root):
         self.root = root
@@ -284,6 +366,8 @@ class MuadDataViewer:
         self.show_scalebar = tk.IntVar()
         self.export_image_format = tk.StringVar(value="PNG")
         self.pixel_size = tk.DoubleVar(value=1.0)
+        self.cells_per_pixel = None
+        self._pixel_size_from_hdf5 = False
         self.scale_length = tk.DoubleVar(value=50)
         self.single_file_label = None  # For displaying loaded file info
         self.single_file_name = None   # Store loaded file name
@@ -404,6 +488,8 @@ class MuadDataViewer:
 
         # Spatial scale bar for RGB overlay
         self.rgb_pixel_size = tk.DoubleVar(value=1.0)
+        self.rgb_cells_per_pixel = None
+        self._rgb_pixel_size_from_hdf5 = False
         self.rgb_scale_length = tk.IntVar(value=100)  # whole µm only
         self.rgb_show_scalebar = tk.BooleanVar(value=True)
 
@@ -1131,96 +1217,104 @@ class MuadDataViewer:
         display_frame = tk.Frame(self.single_tab)
         display_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
-        # --- Load & display ---
-        load_group = self._create_collapsible_group(control_frame, "Load and Display", expanded=True)
-        _load_cmd_width = 12
-        ttk.Button(load_group, text="Load Matrix", command=self.load_single_file, width=_load_cmd_width).pack(pady=(0, 4))
-        ttk.Button(load_group, text="Import HDF5", command=self.import_hdf5_session, width=_load_cmd_width).pack(pady=(0, 2))
-        self.hdf5_session_label = ttk.Label(load_group, text="HDF5: None", style="Status.TLabel")
-        self.hdf5_session_label.pack(anchor='center', pady=(0, 4))
-        self.hdf5_selectors_frame = ttk.Frame(load_group)
-        self.hdf5_selectors_frame.pack(fill=tk.X, pady=(0, 4))
-        hdf5_center = ttk.Frame(self.hdf5_selectors_frame)
-        hdf5_center.pack(anchor=tk.CENTER)
-        ttk.Label(hdf5_center, text="Sample").pack(anchor=tk.CENTER)
+        # --- Load ---
+        load_group = self._create_collapsible_group(control_frame, "Load", expanded=True)
+        load_grid = ttk.Frame(load_group)
+        load_grid.pack(fill=tk.X)
+        load_grid.columnconfigure(0, weight=1, uniform="load")
+        load_grid.columnconfigure(1, weight=1, uniform="load")
+        ttk.Button(load_grid, text="Matrix", command=self.load_single_file, width=11).grid(
+            row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 6)
+        )
+        ttk.Button(load_grid, text="Import HDF5", command=self.import_hdf5_session, width=11).grid(
+            row=0, column=1, sticky="ew", padx=(3, 0), pady=(0, 6)
+        )
+        loaded_col = ttk.Frame(load_grid)
+        loaded_col.grid(row=1, column=0, sticky="nw", padx=(2, 4))
+        ttk.Label(loaded_col, text="LOADED:", font=("TkDefaultFont", 11, "italic")).pack(anchor="w")
+        self.single_file_label = ttk.Label(
+            loaded_col,
+            text="None",
+            font=("TkDefaultFont", 11, "italic"),
+            wraplength=100,
+            justify="left",
+        )
+        self.single_file_label.pack(anchor="w")
+
+        selectors = ttk.Frame(load_grid)
+        selectors.grid(row=1, column=1, sticky="new")
+        self.hdf5_selectors_frame = selectors
+        ttk.Label(selectors, text="Sample").pack(anchor=tk.CENTER)
         self.hdf5_sample_combo = ttk.Combobox(
-            hdf5_center,
-            textvariable=self.hdf5_sample,
-            state="disabled",
-            width=_load_cmd_width,
+            selectors, textvariable=self.hdf5_sample, state="disabled", width=11
         )
-        self.hdf5_sample_combo.pack(pady=(0, 4))
+        self.hdf5_sample_combo.pack(fill=tk.X, pady=(0, 4))
         self.hdf5_sample_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_hdf5_sample_changed())
-        ttk.Label(hdf5_center, text="Units").pack(anchor=tk.CENTER)
+        ttk.Label(selectors, text="Units").pack(anchor=tk.CENTER)
         self.hdf5_unit_combo = ttk.Combobox(
-            hdf5_center,
-            textvariable=self.hdf5_unit,
-            state="disabled",
-            width=_load_cmd_width,
+            selectors, textvariable=self.hdf5_unit, state="disabled", width=11
         )
-        self.hdf5_unit_combo.pack(pady=(0, 4))
+        self.hdf5_unit_combo.pack(fill=tk.X, pady=(0, 4))
         self.hdf5_unit_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_hdf5_unit_changed())
-        ttk.Label(hdf5_center, text="Element").pack(anchor=tk.CENTER)
+        ttk.Label(selectors, text="Element").pack(anchor=tk.CENTER)
         self.hdf5_element_combo = ttk.Combobox(
-            hdf5_center,
-            textvariable=self.hdf5_element,
-            state="disabled",
-            width=_load_cmd_width,
+            selectors, textvariable=self.hdf5_element, state="disabled", width=11
         )
-        self.hdf5_element_combo.pack(pady=(0, 4))
-        ttk.Label(load_group, text="Colormap").pack(anchor='w')
-        cmap_menu = ttk.Combobox(load_group, textvariable=self.single_colormap, values=plt.colormaps(), font=("TkDefaultFont", 12), width=12)
+        self.hdf5_element_combo.pack(fill=tk.X, pady=(0, 4))
+        self.hdf5_session_label = ttk.Label(
+            load_grid, text="", style="Status.TLabel", wraplength=220, justify="left"
+        )
+        self.hdf5_session_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.hdf5_session_label.grid_remove()
+
+        # --- Display ---
+        display_group = self._create_collapsible_group(control_frame, "Display", expanded=True)
+        ttk.Label(display_group, text="Colormap").pack(anchor="w")
+        cmap_menu = ttk.Combobox(
+            display_group,
+            textvariable=self.single_colormap,
+            values=plt.colormaps(),
+            font=("TkDefaultFont", 12),
+            width=18,
+        )
         cmap_menu.pack(fill=tk.X, pady=(0, 4))
-        min_label_frame = ttk.Frame(load_group)
+        min_label_frame = ttk.Frame(display_group)
         min_label_frame.pack(fill=tk.X)
         ttk.Label(min_label_frame, text="Min Value").pack(side=tk.LEFT)
         ttk.Button(min_label_frame, text="Set to 0", command=self.set_single_min_to_zero, width=8).pack(side=tk.RIGHT, padx=(5, 0))
-        _lf_bg = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
-        self.min_val_label = ttk.Label(load_group, text="0.00")
-        self.min_val_label.pack(anchor='w')
-        self.min_slider = ttk.Scale(load_group, from_=0, to=1, orient=tk.HORIZONTAL,
-                                    variable=self.single_min)
+        self.min_val_label = ttk.Label(display_group, text="0.00")
+        self.min_val_label.pack(anchor="w")
+        self.min_slider = ttk.Scale(display_group, from_=0, to=1, orient=tk.HORIZONTAL, variable=self.single_min)
         self.min_slider.pack(fill=tk.X, pady=(0, 2))
         def _single_min_motion(e):
             self.min_val_label.config(text=f"{self.single_min.get():.2f}")
             self.view_single_map(update_layout=False)
         self.min_slider.bind("<ButtonRelease-1>", _single_min_motion)
         self.min_slider.bind("<B1-Motion>", _single_min_motion)
-        ttk.Label(load_group, text="Max Value").pack(anchor='w')
-        self.max_val_label = ttk.Label(load_group, text="1.00")
-        self.max_val_label.pack(anchor='w')
-        max_slider_frame = ttk.Frame(load_group)
+        ttk.Label(display_group, text="Max Value").pack(anchor="w")
+        self.max_val_label = ttk.Label(display_group, text="1.00")
+        self.max_val_label.pack(anchor="w")
+        max_slider_frame = ttk.Frame(display_group)
         max_slider_frame.pack(fill=tk.X)
-        self.max_slider = ttk.Scale(max_slider_frame, from_=0, to=1, orient=tk.HORIZONTAL,
-                                    variable=self.single_max)
+        self.max_slider = ttk.Scale(max_slider_frame, from_=0, to=1, orient=tk.HORIZONTAL, variable=self.single_max)
         self.max_slider.pack(side=tk.LEFT, fill=tk.X, expand=True)
         def _single_max_motion(e):
             self.max_val_label.config(text=f"{self.single_max.get():.2f}")
             self.view_single_map(update_layout=False)
         self.max_slider.bind("<ButtonRelease-1>", _single_max_motion)
         self.max_slider.bind("<B1-Motion>", _single_max_motion)
-        slider_max_frame = ttk.Frame(load_group)
+        slider_max_frame = ttk.Frame(display_group)
         slider_max_frame.pack(fill=tk.X, pady=(2, 0))
         ttk.Label(slider_max_frame, text="Slider Max:").pack(side=tk.LEFT)
-        self.max_slider_limit_entry = ttk.Entry(slider_max_frame, textvariable=self.max_slider_limit, width=8)
+        self.max_slider_limit_entry = ttk.Entry(slider_max_frame, textvariable=self.max_slider_limit, width=6)
         self.max_slider_limit_entry.pack(side=tk.LEFT)
         self.max_slider_limit_entry.bind("<Return>", lambda e: self.set_max_slider_limit())
         self.max_slider_limit_entry.bind("<FocusOut>", lambda e: self.set_max_slider_limit())
-        ttk.Checkbutton(load_group, text="Show Color Bar", variable=self.show_colorbar, command=self.view_single_map).pack(anchor='w')
-        ttk.Checkbutton(load_group, text="Show Scale Bar", variable=self.show_scalebar, command=self.view_single_map).pack(anchor='w')
-        export_fmt_row = ttk.Frame(load_group)
-        export_fmt_row.pack(fill=tk.X, pady=(4, 0))
-        ttk.Label(export_fmt_row, text="Export format:").pack(side=tk.LEFT)
-        ttk.Combobox(
-            export_fmt_row,
-            textvariable=self.export_image_format,
-            values=["PNG", "TIFF"],
-            width=8,
-            state="readonly",
-        ).pack(side=tk.LEFT, padx=(5, 0))
+        ttk.Checkbutton(display_group, text="Show Color Bar", variable=self.show_colorbar, command=self.view_single_map).pack(anchor="w")
+        ttk.Checkbutton(display_group, text="Show Scale Bar", variable=self.show_scalebar, command=self.view_single_map).pack(anchor="w")
 
-        # --- Commands ---
-        commands_group = self._create_collapsible_group(control_frame, "Commands", expanded=True)
+        # --- Update & Export ---
+        commands_group = self._create_collapsible_group(control_frame, "Update & Export", expanded=True)
         elem_action_frame = ttk.Frame(commands_group)
         elem_action_frame.pack(fill=tk.X, pady=(4, 2))
         viewmap_icon = self.button_icons.get('viewmap')
@@ -1250,7 +1344,7 @@ class MuadDataViewer:
         save_icon = self.button_icons.get('save')
         save_cell = ttk.Frame(elem_action_frame)
         save_cell.pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Label(save_cell, text="Save PNG", style="Hint.TLabel").pack(pady=(0, 2))
+        ttk.Label(save_cell, text="Save", style="Hint.TLabel").pack(pady=(0, 2))
         if save_icon:
             save_btn = tk.Button(save_cell, image=save_icon, command=self.save_single_image, padx=4, pady=12, bg='#f0f0f0', relief='raised', activebackground='#4CAF50')
             save_btn.image = save_icon
@@ -1267,6 +1361,72 @@ class MuadDataViewer:
             math_btn.pack(anchor=tk.CENTER)
         else:
             ttk.Button(map_math_cell, text="Map Math", command=self.open_map_math, style="Green.TButton", width=10).pack(anchor=tk.CENTER)
+        export_fmt_row = ttk.Frame(commands_group)
+        export_fmt_row.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(export_fmt_row, text="Export format:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            export_fmt_row,
+            textvariable=self.export_image_format,
+            values=["PNG", "TIFF"],
+            width=6,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=(5, 0))
+
+        # --- Scale bar ---
+        scale_group = self._create_collapsible_group(control_frame, "Scale Bar", expanded=False)
+        scale_grid = ttk.Frame(scale_group)
+        scale_grid.pack(fill=tk.X)
+        ttk.Label(scale_grid, text="Pixel size (µm)").grid(row=0, column=0, sticky="w", pady=1)
+        self.pixel_size_entry = ttk.Entry(scale_grid, textvariable=self.pixel_size, width=4)
+        self.pixel_size_entry.grid(row=0, column=1, sticky="w", padx=(8, 0), pady=1)
+        self.pixel_size_entry.bind("<Return>", lambda e: self.view_single_map())
+        self.pixel_size_entry.bind("<FocusOut>", lambda e: self.view_single_map())
+        ttk.Label(scale_grid, text="Cells/pixel").grid(row=1, column=0, sticky="w", pady=1)
+        self.cells_per_pixel_label = ttk.Label(
+            scale_grid, text="", foreground="#8a5a00", font=("TkDefaultFont", 12, "bold")
+        )
+        self.cells_per_pixel_label.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=1)
+        ttk.Label(scale_grid, text="Length (µm)").grid(row=2, column=0, sticky="w", pady=1)
+        self.scale_length_entry = ttk.Entry(scale_grid, textvariable=self.scale_length, width=4)
+        self.scale_length_entry.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=1)
+        self.scale_length_entry.bind("<Return>", lambda e: self.view_single_map())
+        self.scale_length_entry.bind("<FocusOut>", lambda e: self.view_single_map())
+
+        # --- Zoom & crop ---
+        zoom_group = self._create_collapsible_group(control_frame, "Zoom and Crop", expanded=False)
+        self.zoom_button = ttk.Button(zoom_group, text="Select region", command=self.toggle_zoom_mode, width=10)
+        self.zoom_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.save_crop_button = ttk.Button(zoom_group, text="Save cropped", command=self.save_cropped_matrix, state=tk.DISABLED, width=10)
+        self.save_crop_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.reset_zoom_button = ttk.Button(zoom_group, text="Reset view", command=self.reset_zoom, state=tk.DISABLED, width=10)
+        self.reset_zoom_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.crop_listbox = tk.Listbox(zoom_group, height=4, exportselection=False)
+        self.crop_listbox.pack(fill=tk.X, pady=(2, 2))
+        self.crop_listbox.bind("<<ListboxSelect>>", self._on_crop_list_select)
+        self.crop_listbox.bind("<Double-Button-1>", self._preview_saved_crop)
+        ttk.Label(
+            zoom_group,
+            text="Reset view before the next region.",
+            style="Hint.TLabel",
+        ).pack(anchor=tk.W, pady=(0, 2))
+        self._create_tooltip(self.crop_listbox, "Click a saved crop to outline it on the map. Double-click to view it.")
+        self.remove_crop_button = ttk.Button(zoom_group, text="Remove crop", command=self.remove_selected_crop, width=12)
+        self.remove_crop_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.batch_export_button = ttk.Button(zoom_group, text="Batch export", command=self.batch_export_crops, width=12)
+        self.batch_export_button.pack(anchor=tk.CENTER, pady=(0, 0))
+        self._create_tooltip(
+            self.batch_export_button,
+            "Write the saved rectangles for this element, or for every element of this sample.",
+        )
+
+        # --- Region statistics ---
+        region_group = self._create_collapsible_group(control_frame, "Region Statistics", expanded=False)
+        self.polygon_button = ttk.Button(region_group, text="Select ROI", command=self.toggle_polygon_mode, width=10)
+        self.polygon_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.view_stats_button = ttk.Button(region_group, text="Tabulate", command=self.show_polygon_results_window, width=10)
+        self.view_stats_button.pack(anchor=tk.CENTER, pady=(0, 2))
+        self.clear_polygons_button = ttk.Button(region_group, text="Clear polygons", command=self.clear_all_polygons, width=10)
+        self.clear_polygons_button.pack(anchor=tk.CENTER, pady=(0, 0))
 
         # --- Detection limit (LOD): background 3σ filtering ---
         lod_group = self._create_collapsible_group(control_frame, "Detection Limit Filter", expanded=True)
@@ -1363,59 +1523,6 @@ class MuadDataViewer:
                 width=17,
             )
             self.lod_save_button.pack(anchor=tk.CENTER)
-
-        # --- Scale bar ---
-        scale_group = self._create_collapsible_group(control_frame, "Scale Bar", expanded=False)
-        row1 = ttk.Frame(scale_group)
-        row1.pack(fill=tk.X, pady=(2, 0))
-        ttk.Label(row1, text="Pixel size (µm):").pack(side=tk.LEFT)
-        self.pixel_size_entry = ttk.Entry(row1, textvariable=self.pixel_size, width=8)
-        self.pixel_size_entry.pack(side=tk.LEFT, padx=(5, 0))
-        self.pixel_size_entry.bind("<Return>", lambda e: self.view_single_map())
-        self.pixel_size_entry.bind("<FocusOut>", lambda e: self.view_single_map())
-        row2 = ttk.Frame(scale_group)
-        row2.pack(fill=tk.X, pady=(2, 0))
-        ttk.Label(row2, text="Length (µm):").pack(side=tk.LEFT)
-        self.scale_length_entry = ttk.Entry(row2, textvariable=self.scale_length, width=8)
-        self.scale_length_entry.pack(side=tk.LEFT, padx=(5, 0))
-        self.scale_length_entry.bind("<Return>", lambda e: self.view_single_map())
-        self.scale_length_entry.bind("<FocusOut>", lambda e: self.view_single_map())
-
-        # --- Zoom & crop ---
-        zoom_group = self._create_collapsible_group(control_frame, "Zoom and Crop", expanded=False)
-        self.zoom_button = ttk.Button(zoom_group, text="Select region", command=self.toggle_zoom_mode, width=10)
-        self.zoom_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.save_crop_button = ttk.Button(zoom_group, text="Save cropped", command=self.save_cropped_matrix, state=tk.DISABLED, width=10)
-        self.save_crop_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.reset_zoom_button = ttk.Button(zoom_group, text="Reset view", command=self.reset_zoom, state=tk.DISABLED, width=10)
-        self.reset_zoom_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.crop_listbox = tk.Listbox(zoom_group, height=4, exportselection=False)
-        self.crop_listbox.pack(fill=tk.X, pady=(2, 2))
-        self.crop_listbox.bind("<<ListboxSelect>>", self._on_crop_list_select)
-        self.crop_listbox.bind("<Double-Button-1>", self._preview_saved_crop)
-        ttk.Label(
-            zoom_group,
-            text="Reset view before the next region.",
-            style="Hint.TLabel",
-        ).pack(anchor=tk.W, pady=(0, 2))
-        self._create_tooltip(self.crop_listbox, "Click a saved crop to outline it on the map. Double-click to view it.")
-        self.remove_crop_button = ttk.Button(zoom_group, text="Remove crop", command=self.remove_selected_crop, width=12)
-        self.remove_crop_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.batch_export_button = ttk.Button(zoom_group, text="Batch export", command=self.batch_export_crops, width=12)
-        self.batch_export_button.pack(anchor=tk.CENTER, pady=(0, 0))
-        self._create_tooltip(
-            self.batch_export_button,
-            "Write the saved rectangles for this element, or for every element of this sample.",
-        )
-
-        # --- Region statistics ---
-        region_group = self._create_collapsible_group(control_frame, "Region Statistics", expanded=False)
-        self.polygon_button = ttk.Button(region_group, text="Select ROI", command=self.toggle_polygon_mode, width=10)
-        self.polygon_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.view_stats_button = ttk.Button(region_group, text="Tabulate", command=self.show_polygon_results_window, width=10)
-        self.view_stats_button.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.clear_polygons_button = ttk.Button(region_group, text="Clear polygons", command=self.clear_all_polygons, width=10)
-        self.clear_polygons_button.pack(anchor=tk.CENTER, pady=(0, 0))
 
         # --- Specimen mask → ROI (beta) ---
         wand_group = self._create_collapsible_group(control_frame, "Specimen Mask -> ROI (beta)", expanded=False)
@@ -1514,15 +1621,6 @@ class MuadDataViewer:
         self.magic_wand_k.trace_add("write", lambda *args: self._update_magic_wand_k_label())
         self.magic_wand_k_scale = wand_scale
         wand_scale.bind("<ButtonRelease-1>", self._on_magic_wand_slider_release)
-
-        self.single_file_label = ttk.Label(
-            control_frame,
-            text="Loaded file: None",
-            foreground="#555555",
-            font=("TkDefaultFont", 12, "normal"),
-            wraplength=200,
-        )
-        self.single_file_label.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
 
         self.single_figure, self.single_ax = plt.subplots()
         self.single_ax.axis('off')
@@ -2875,9 +2973,9 @@ class MuadDataViewer:
                 status = " (zoomed)"
             elif self.original_matrix is not None:
                 status = " (modified)"
-            self.single_file_label.config(text=f"Loaded file: {self.single_file_name}{status}")
+            self.single_file_label.config(text=f"{self.single_file_name}{status}")
         else:
-            self.single_file_label.config(text="Loaded file: None")
+            self.single_file_label.config(text="None")
 
     # --- End Math Expression Functionality ---
 
@@ -3706,7 +3804,7 @@ class MuadDataViewer:
         
         # Calculate statistics
         pixel_count = len(values)
-        pixel_size_um = self.pixel_size.get()
+        pixel_size_um = self._effective_pixel_size_um()
         area_um2 = pixel_count * (pixel_size_um ** 2)
         
         # For mode, use the most frequent value (rounded for continuous data)
@@ -4311,14 +4409,21 @@ class MuadDataViewer:
 
         scale_group = ttk.LabelFrame(control_frame, text="Spatial scale bar", padding=10)
         scale_group.pack(fill=tk.X, pady=(0, 5))
-        scalebar_row1 = ttk.Frame(scale_group)
-        scalebar_row1.pack(fill=tk.X)
-        ttk.Label(scalebar_row1, text="Pixel size (µm/px):").pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Entry(scalebar_row1, textvariable=self.rgb_pixel_size, width=8).pack(side=tk.LEFT)
-        scalebar_row2 = ttk.Frame(scale_group)
-        scalebar_row2.pack(fill=tk.X, pady=(2, 0))
-        ttk.Label(scalebar_row2, text="Length (µm):").pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Entry(scalebar_row2, textvariable=self.rgb_scale_length, width=8).pack(side=tk.LEFT)
+        scale_grid = ttk.Frame(scale_group)
+        scale_grid.pack(fill=tk.X)
+        ttk.Label(scale_grid, text="Pixel size (µm)").grid(row=0, column=0, sticky="w", pady=1)
+        ttk.Entry(scale_grid, textvariable=self.rgb_pixel_size, width=4).grid(
+            row=0, column=1, sticky="w", padx=(8, 0), pady=1
+        )
+        ttk.Label(scale_grid, text="Cells/pixel").grid(row=1, column=0, sticky="w", pady=1)
+        self.rgb_cells_per_pixel_label = ttk.Label(
+            scale_grid, text="", foreground="#8a5a00", font=("TkDefaultFont", 12, "bold")
+        )
+        self.rgb_cells_per_pixel_label.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=1)
+        ttk.Label(scale_grid, text="Length (µm)").grid(row=2, column=0, sticky="w", pady=1)
+        ttk.Entry(scale_grid, textvariable=self.rgb_scale_length, width=4).grid(
+            row=2, column=1, sticky="w", padx=(8, 0), pady=1
+        )
         ttk.Checkbutton(scale_group, text="Show scale bar", variable=self.rgb_show_scalebar).pack(anchor='w', pady=(2, 0))
 
         overlay_group = ttk.LabelFrame(control_frame, text="Overlay", padding=10)
@@ -4600,6 +4705,7 @@ class MuadDataViewer:
 
         default_sample = self.rgb_hdf5_sample.get().strip()
         self._apply_hdf5_pixel_size(self.rgb_hdf5_pixel_sizes_xy, default_sample, self.rgb_pixel_size)
+        self._clear_cells_per_pixel(rgb=True, from_hdf5=True)
 
         if self.file_root_label is not None and default_sample:
             self.file_root_label.config(text=f"Dataset: {default_sample}")
@@ -4615,6 +4721,7 @@ class MuadDataViewer:
     def _on_rgb_hdf5_sample_changed(self):
         sample = self.rgb_hdf5_sample.get().strip()
         self._apply_hdf5_pixel_size(self.rgb_hdf5_pixel_sizes_xy, sample, self.rgb_pixel_size)
+        self._clear_cells_per_pixel(rgb=True, from_hdf5=True)
         self._clear_rgb_channels_only()
 
     def _on_rgb_hdf5_unit_changed(self):
@@ -4764,6 +4871,7 @@ class MuadDataViewer:
             return False
 
         self._apply_hdf5_pixel_size(self.rgb_hdf5_pixel_sizes_xy, sample, self.rgb_pixel_size)
+        self._clear_cells_per_pixel(rgb=True, from_hdf5=True)
 
         self._apply_rgb_channel_loaded(channel, mat, sample, element, unit_type=unit)
         custom_dialogs.showinfo(
@@ -4867,7 +4975,8 @@ class MuadDataViewer:
         self.hdf5_unit.set("ppm")
         self.hdf5_element.set("")
         if hasattr(self, "hdf5_session_label"):
-            self.hdf5_session_label.config(text="HDF5: None")
+            self.hdf5_session_label.config(text="")
+            self.hdf5_session_label.grid_remove()
         if hasattr(self, "hdf5_sample_combo"):
             self.hdf5_sample_combo["values"] = []
             self.hdf5_unit_combo["values"] = []
@@ -4912,6 +5021,7 @@ class MuadDataViewer:
     def _on_hdf5_sample_changed(self):
         sample = self.hdf5_sample.get().strip()
         self._apply_hdf5_pixel_size(self.hdf5_pixel_sizes_xy, sample, self.pixel_size)
+        self._clear_cells_per_pixel(from_hdf5=True)
 
     def _apply_hdf5_session_metadata(self, meta):
         samples = sorted([s.name for s in meta.samples], key=self._natural_sort_key)
@@ -4937,6 +5047,7 @@ class MuadDataViewer:
 
         default_sample = self.hdf5_sample.get().strip()
         self._apply_hdf5_pixel_size(self.hdf5_pixel_sizes_xy, default_sample, self.pixel_size)
+        self._clear_cells_per_pixel(from_hdf5=True)
 
         if meta.imaging_model == hdf5_session.ImagingModel.FROM_SELECTIONS:
             custom_dialogs.showwarning(
@@ -4986,6 +5097,7 @@ class MuadDataViewer:
         self.hdf5_session_meta = meta
         basename = os.path.basename(path)
         self.hdf5_session_label.config(text=f"HDF5: {basename}")
+        self.hdf5_session_label.grid()
         self._apply_hdf5_session_metadata(meta)
 
         try:
@@ -4998,7 +5110,7 @@ class MuadDataViewer:
             )
 
         if hasattr(self, "single_file_label") and self.single_file_label is not None:
-            self.single_file_label.config(text="Loaded file: None (HDF5 session imported)")
+            self.single_file_label.config(text="None")
 
     def _load_hdf5_map(self):
         """Reconstruct the HDF5 raster for the current sample/element selection."""
@@ -5056,11 +5168,12 @@ class MuadDataViewer:
         self.max_slider_limit.set(round(max_val))
 
         self._apply_hdf5_pixel_size(self.hdf5_pixel_sizes_xy, sample, self.pixel_size)
+        self._clear_cells_per_pixel(from_hdf5=True)
 
         self._reset_lod_state()
         if hasattr(self, "single_file_label") and self.single_file_label is not None:
             self.single_file_label.config(
-                text=f"Loaded: {sample} · {element} ({unit}) from HDF5"
+                text=f"{sample} · {element} ({unit})"
             )
         self._load_saved_crops()
         self.load_polygons_for_file()
@@ -5074,6 +5187,7 @@ class MuadDataViewer:
         try:
             mat = self._load_matrix_file(path)
             self._discard_zoom_view()
+            self._remember_cells_per_pixel(mat)
             self.single_matrix = mat
             # Update min/max values and sliders
             min_val = np.nanmin(mat)
@@ -5093,7 +5207,7 @@ class MuadDataViewer:
             self.single_file_path = path  # Store full path for polygon persistence
             parsed = self.parse_matrix_filename(path)
             self.single_units = parsed[2] if parsed else None
-            self.single_file_label.config(text=f"Loaded file: {self.single_file_name}")
+            self.update_file_label()
             self._reset_lod_state()
 
             # Load polygons and shared crop rectangles for this sample
@@ -5103,10 +5217,11 @@ class MuadDataViewer:
             self.view_single_map()
         except Exception as e:
             custom_dialogs.showerror(self.root, "Error", f"Failed to load matrix file:\n{e}")
-            self.single_file_label.config(text="Loaded file: None")
+            self.single_file_label.config(text="None")
             self.single_file_name = None
             self.single_file_path = None
             self.single_units = None
+            self._clear_cells_per_pixel()
             self._reset_lod_state()
 
     def view_single_map(self, update_layout=True):
@@ -5133,11 +5248,8 @@ class MuadDataViewer:
         vmin = self.single_min.get()
         vmax = self.single_max.get()
         self.single_ax.clear()
-        # Use physical extent when pixel size is set (1 µm = 1 µm on axes; publication-quality figures)
-        try:
-            pixel_size_um = float(self.pixel_size.get())
-        except (TypeError, ValueError):
-            pixel_size_um = 0.0
+        # Typed pixel size is one measurement. Copied squares are drawn at that size / cells per pixel.
+        pixel_size_um = self._effective_pixel_size_um()
         cmap = plt.get_cmap(self.single_colormap.get())
         if isinstance(display_mat, np.ma.MaskedArray):
             cmap = cmap.copy()
@@ -5202,7 +5314,7 @@ class MuadDataViewer:
                 dx, _H, W = ext
                 bar_frac = scale_um / (W * dx) if W * dx > 0 else 0.05
             else:
-                ps = self.pixel_size.get()
+                ps = pixel_size_um
                 bar_px = (scale_um / ps) if ps and ps > 0 else scale_um
                 bar_frac = bar_px / W if W > 0 else 0.05
             bar_frac = min(bar_frac, 0.4)
@@ -5440,6 +5552,7 @@ class MuadDataViewer:
             return
         try:
             mat = self._load_matrix_file(path)
+            self._remember_cells_per_pixel(mat, rgb=True)
             file_name = os.path.basename(path)
 
             # Parse filename to extract sample and element
@@ -5516,7 +5629,7 @@ class MuadDataViewer:
         self.rgb_scale_bar_ax.set_facecolor('black')
         self.rgb_scale_bar_ax.axis('off')
         if self.rgb_show_scalebar.get():
-            pixel_size_um = self.rgb_pixel_size.get()
+            pixel_size_um = self._rgb_cell_size_um()
             scale_bar_um = int(self.rgb_scale_length.get())
             if pixel_size_um > 0:
                 scale_bar_px = max(1, int(round(scale_bar_um / pixel_size_um)))
@@ -5938,9 +6051,10 @@ class MuadDataViewer:
                 ax_main.set_facecolor('black')
                 scale_bar_ax.set_facecolor('black')
                 scale_bar_ax.axis('off')
-                if self.rgb_show_scalebar.get() and self.rgb_pixel_size.get() > 0:
+                cell_um = self._rgb_cell_size_um()
+                if self.rgb_show_scalebar.get() and cell_um > 0:
                     scale_bar_um = int(self.rgb_scale_length.get())
-                    scale_bar_px = max(1, int(round(scale_bar_um / self.rgb_pixel_size.get())))
+                    scale_bar_px = max(1, int(round(scale_bar_um / cell_um)))
                     p0_display = ax_main.transData.transform((0, 0))
                     p1_display = ax_main.transData.transform((scale_bar_px, 0))
                     p0_fig = fig.transFigure.inverted().transform(p0_display)
@@ -6081,9 +6195,10 @@ class MuadDataViewer:
                 ax.set_facecolor('black')
                 scale_bar_ax.set_facecolor('black')
                 scale_bar_ax.axis('off')
-                if self.rgb_show_scalebar.get() and self.rgb_pixel_size.get() > 0:
+                cell_um = self._rgb_cell_size_um()
+                if self.rgb_show_scalebar.get() and cell_um > 0:
                     scale_bar_um = int(self.rgb_scale_length.get())
-                    scale_bar_px = max(1, int(round(scale_bar_um / self.rgb_pixel_size.get())))
+                    scale_bar_px = max(1, int(round(scale_bar_um / cell_um)))
                     p0_display = ax.transData.transform((0, 0))
                     p1_display = ax.transData.transform((scale_bar_px, 0))
                     p0_fig = fig.transFigure.inverted().transform(p0_display)
